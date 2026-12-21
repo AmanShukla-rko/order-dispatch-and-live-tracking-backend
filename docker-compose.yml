@@ -1,0 +1,40 @@
+services:
+  db:
+    image: postgis/postgis:16-3.4
+    environment:
+      POSTGRES_USER: postgres
+      POSTGRES_PASSWORD: postgres
+      POSTGRES_DB: tomato
+    ports:
+      - "54329:5432"
+    volumes:
+      - tomato-pgdata:/var/lib/postgresql/data
+      - ./docker/postgres/init-test-db.sql:/docker-entrypoint-initdb.d/10-test-db.sql:ro
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U postgres -d tomato"]
+      interval: 5s
+      timeout: 5s
+      retries: 12
+
+  app:
+    build: .
+    depends_on:
+      db:
+        condition: service_healthy
+    environment:
+      NODE_ENV: production
+      PORT: 3000
+      HOST: 0.0.0.0
+      LOG_LEVEL: info
+      DATABASE_URL: postgres://postgres:postgres@db:5432/tomato
+      RUN_MIGRATIONS: "true"
+      JWT_SECRET: ${JWT_SECRET:-change-me-in-production-please}
+      PAYMENT_WEBHOOK_SECRET: ${PAYMENT_WEBHOOK_SECRET:-whsec_aiopen_r2_test}
+      ENABLE_EVAL: "false"
+      ADMIN_EMAIL: ${ADMIN_EMAIL:-admin@tomato.local}
+      ADMIN_PASSWORD: ${ADMIN_PASSWORD:-tomato-admin-123}
+    ports:
+      - "3000:3000"
+
+volumes:
+  tomato-pgdata:
