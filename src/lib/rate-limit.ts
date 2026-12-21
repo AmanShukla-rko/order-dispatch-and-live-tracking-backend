@@ -7,14 +7,19 @@ interface Bucket {
 }
 
 const buckets = new Map<string, Bucket>();
+const MAX_BUCKETS = 50_000;
 let lastSweep = Date.now();
+
+function sweepExpired(now: number): void {
+  for (const [key, bucket] of buckets) {
+    if (bucket.resetAt <= now) buckets.delete(key);
+  }
+}
 
 function sweep(now: number): void {
   if (now - lastSweep < 60_000) return;
   lastSweep = now;
-  for (const [key, bucket] of buckets) {
-    if (bucket.resetAt <= now) buckets.delete(key);
-  }
+  sweepExpired(now);
 }
 
 export interface RateLimitResult {
@@ -26,6 +31,13 @@ export function consumeRateLimit(key: string, limit: number, windowMs: number, n
   sweep(now);
   let bucket = buckets.get(key);
   if (!bucket || bucket.resetAt <= now) {
+    if (!bucket && buckets.size >= MAX_BUCKETS) {
+      sweepExpired(now);
+      if (buckets.size >= MAX_BUCKETS) {
+        const oldest = buckets.keys().next().value;
+        if (oldest !== undefined) buckets.delete(oldest);
+      }
+    }
     bucket = { count: 0, resetAt: now + windowMs };
     buckets.set(key, bucket);
   }

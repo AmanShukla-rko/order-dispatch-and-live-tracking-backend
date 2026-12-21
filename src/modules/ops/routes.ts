@@ -4,6 +4,7 @@ import { config } from '../../config.js';
 import { jsonValue, sql } from '../../db/pool.js';
 import { errorResponses } from '../../lib/errors.js';
 import { authenticate, requireRole } from '../../lib/auth.js';
+import { enforceRateLimit } from '../../lib/rate-limit.js';
 import { getOrderDetail, toIso } from '../orders/service.js';
 import { classifyDelay, type DelayReason } from '../support/delay.js';
 
@@ -25,9 +26,10 @@ export async function opsRoutes(app: FastifyInstance): Promise<void> {
         response: errorResponses,
       },
     },
-    async (request) => {
+    async (request, reply) => {
       const user = await authenticate(request);
       requireRole(user, 'admin');
+      enforceRateLimit(reply, `ops:delays:${user.userId}`, 120, 60_000);
       const query = request.query as { window_minutes?: number };
       const windowMinutes = query.window_minutes ?? 180;
       const nowMs = Date.now();
@@ -103,9 +105,10 @@ export async function opsRoutes(app: FastifyInstance): Promise<void> {
         response: errorResponses,
       },
     },
-    async (request) => {
+    async (request, reply) => {
       const user = await authenticate(request);
       requireRole(user, 'admin');
+      enforceRateLimit(reply, `ops:surge:${user.userId}`, 120, 60_000);
 
       const demandRows = await sql<{ lat: number; lng: number; waiting: number; oldest_ready_at: Date | string | null }[]>`
         SELECT round(r.lat::numeric, 2)::float8 AS lat, round(r.lng::numeric, 2)::float8 AS lng,
@@ -165,9 +168,10 @@ export async function opsRoutes(app: FastifyInstance): Promise<void> {
         response: errorResponses,
       },
     },
-    async (request) => {
+    async (request, reply) => {
       const user = await authenticate(request);
       requireRole(user, 'admin');
+      enforceRateLimit(reply, `ops:audit:${user.userId}`, 120, 60_000);
 
       const duplicateAssignments = await sql`
         SELECT order_id, count(*)::int AS active_assignments

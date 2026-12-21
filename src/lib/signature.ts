@@ -16,8 +16,11 @@ export function parseSignatureHeader(header: string | undefined): { timestamp: n
     const key = segment.slice(0, separator).trim();
     const value = segment.slice(separator + 1).trim();
     if (key === 't') {
-      if (!/^\d+$/.test(value)) throw new AppError(401, 'INVALID_SIGNATURE', 'Signature timestamp is malformed');
+      if (!/^\d{1,20}$/.test(value)) throw new AppError(401, 'INVALID_SIGNATURE', 'Signature timestamp is malformed');
       timestamp = Number(value);
+      if (!Number.isSafeInteger(timestamp)) {
+        throw new AppError(401, 'INVALID_SIGNATURE', 'Signature timestamp is malformed');
+      }
     } else if (key === 'v1' && /^[0-9a-f]{64}$/i.test(value)) {
       signatures.push(value.toLowerCase());
     }

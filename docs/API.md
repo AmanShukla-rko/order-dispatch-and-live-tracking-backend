@@ -37,10 +37,12 @@ Common statuses: `400` validation or bad webhook amount, `401` missing/invalid t
 | `GET` | `/` | public | Redirects to `/docs` |
 | `GET` | `/healthz` | public | Liveness + DB check; `503` if DB is unreachable |
 | `GET` | `/api/health` | public | Minimal `{ "ok": true }` |
-| `POST` | `/api/auth/register` | public | Customer, restaurant or rider; returns JWT |
-| `POST` | `/api/auth/login` | public | Returns JWT |
+| `POST` | `/api/auth/register` | public | Customer, restaurant or rider; returns access + refresh tokens |
+| `POST` | `/api/auth/login` | public | Returns access + refresh tokens |
+| `POST` | `/api/auth/refresh` | refresh token | Rotate refresh token (reuse detection revokes the family) |
+| `POST` | `/api/auth/logout` | authenticated | Revoke all sessions for the user |
 | `GET` | `/api/auth/me` | authenticated | User + role profile |
-| `POST` | `/api/auth/password` | authenticated | Change password |
+| `POST` | `/api/auth/password` | authenticated | Change password; invalidates existing tokens |
 | `GET` | `/api/restaurants` | public | List restaurants |
 | `GET` | `/api/restaurants/:id/menu` | public | Restaurant + menu |
 | `POST` | `/api/orders` | customer | Requires `Idempotency-Key` |
@@ -81,11 +83,26 @@ Register body:
   "token": "eyJ…",
   "token_type": "Bearer",
   "expires_in": 86400,
+  "refresh_token": "opaque-random-token",
+  "refresh_expires_in": 2592000,
   "user": { "id": "…", "role": "customer", "actor_id": "…", "name": "Asha", "email": "asha@example.com" }
 }
 ```
 
 Use `user.actor_id` as the customer/restaurant/rider profile id in URLs.
+
+Access tokens are short-lived JWTs carrying `jti` and `ver`; protected routes also verify the user, role, actor profile and `token_version` in the database, so a role change, logout or password change invalidates existing tokens immediately. Refresh tokens are rotated on every use:
+
+```http
+POST /api/auth/refresh
+Content-Type: application/json
+
+{ "refresh_token": "<opaque-token>" }
+```
+
+The response has the same shape as login (a new access token and a new refresh token). Reusing an already rotated/revoked refresh token returns `401 REFRESH_TOKEN_REUSED` and revokes the whole token family, forcing a fresh login.
+
+`POST /api/auth/logout` (bearer token) revokes all refresh tokens for the user and increments `token_version`, returning `{ "ok": true }`. `POST /api/auth/password` with `{ "current_password": "…", "new_password": "…" }` does the same after changing the password; all existing access and refresh tokens must be replaced by logging in again.
 
 ### Restaurants
 
@@ -257,7 +274,7 @@ data: {"event":"location","order_id":"…","rider_id":"…","status":"PICKED_UP"
 
 - `status` frames carry `order_events.id` as `id`; reconnect with `Last-Event-ID` to replay only events after that id (the snapshot already includes the current state and sets the cursor).
 - `location` frames are ephemeral (no `id`) and sent on each relevant rider ping. ETA uses haversine distance × road factor / speed, plus a pickup buffer while heading to the restaurant; stale locations are flagged.
-- Access is checked before the stream starts. Query token is accepted for browser `EventSource`.
+- Access is checked before the stream starts. Query token is accepted for browser `EventSource`; query tokens are redacted from request logs. Each process caps concurrent tracking subscribers and returns `503 TRACKING_CAPACITY` when full.
 - Heartbeat comments (`: ping`) keep proxies from closing idle connections.
 
 ### Support
@@ -370,9 +387,12 @@ On Windows, run the same flow with Git Bash/WSL, or simply use `npm run simulate
 | `AMOUNT_MISMATCH` | 400 | Webhook amount differs from order total |
 | `INVALID_SIGNATURE`, `STALE_WEBHOOK` | 401 | Webhook signature/timestamp rejected |
 | `EVENT_ID_CONFLICT` | 409 | Webhook event id reused with a different payload |
-| `UNAUTHENTICATED`, `INVALID_TOKEN`, `INVALID_CREDENTIALS` | 401 | Missing/expired/bad credentials |
+| `UNAUTHENTICATED`, `INVALID_TOKEN`, `INVALID_CREDENTIALS` | 401 | Missing/expired/bad credentials or stale session claims |
+| `INVALID_REFRESH_TOKEN`, `REFRESH_TOKEN_EXPIRED`, `REFRESH_TOKEN_REUSED` | 401 | Refresh token unknown, expired, rotated or revoked |
+| `PROFILE_MISSING` | 401 | Authenticated user has no matching role profile |
 | `FORBIDDEN` | 403 | Wrong role or resource ownership |
 | `NOT_FOUND`, `RESTAURANT_NOT_FOUND`, `ORDER_NOT_FOUND` | 404 | Resource does not exist |
+| `TRACKING_CAPACITY` | 503 | Tracking subscriber limit reached for this process |
 | `INVALID_TRANSITION`, `PAYMENT_REQUIRED`, `ORDER_NOT_ASSIGNED` | 409 | Illegal lifecycle move |
 | `OFFER_EXPIRED`, `OFFER_NOT_ACTIVE`, `ORDER_NOT_AVAILABLE`, `CAPACITY_EXCEEDED`, `RIDER_OFFLINE` | 409 | Offer/assignment conflicts |
 | `RATE_LIMITED` | 429 | Includes `Retry-After` and `details.retry_after_seconds` |

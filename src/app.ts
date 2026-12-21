@@ -34,18 +34,50 @@ interface ValidationIssue {
   schemaPath?: string;
 }
 
+function redactUrl(url: string): string {
+  try {
+    const parsed = new URL(url, 'http://internal');
+    for (const key of ['token', 'access_token']) {
+      if (parsed.searchParams.has(key)) parsed.searchParams.set(key, '[REDACTED]');
+    }
+    return `${parsed.pathname}${parsed.search}`;
+  } catch {
+    return url.split('?')[0] ?? '';
+  }
+}
+
 function defaultLogger(): FastifyServerOptions['logger'] {
   if (config.logLevel === 'silent') return false;
   return {
     level: config.logLevel,
-    redact: ['req.headers.authorization', 'req.headers["x-signature"]', 'req.query.token', '*.password', '*.token'],
+    redact: {
+      paths: ['req.headers.authorization', 'req.headers["x-signature"]', '*.password', '*.token', '*.refresh_token'],
+      censor: '[REDACTED]',
+    },
+    serializers: {
+      req(request: {
+        method?: string;
+        url?: string;
+        host?: string;
+        ip?: string;
+        socket?: { remotePort?: number };
+      }) {
+        return {
+          method: request.method,
+          url: redactUrl(request.url ?? ''),
+          host: request.host,
+          remoteAddress: request.ip,
+          remotePort: request.socket?.remotePort,
+        };
+      },
+    },
   };
 }
 
 export async function buildApp(options: BuildAppOptions = {}): Promise<BuiltApp> {
   const app = Fastify({
     logger: options.logger === undefined ? defaultLogger() : options.logger,
-    trustProxy: true,
+    trustProxy: config.trustProxy,
     bodyLimit: 1024 * 1024,
     genReqId: () => crypto.randomUUID(),
   });
@@ -55,8 +87,28 @@ export async function buildApp(options: BuildAppOptions = {}): Promise<BuiltApp>
   if (!options.hub && options.startHub !== false) await hub.start();
   app.decorate('orderHub', hub);
 
+  app.addHook('onRequest', async (_request, reply) => {
+    reply.header('x-content-type-options', 'nosniff');
+    reply.header('x-frame-options', 'DENY');
+    reply.header('referrer-policy', 'no-referrer');
+    reply.header('permissions-policy', 'geolocation=(), camera=(), microphone=()');
+    reply.header('cross-origin-opener-policy', 'same-origin');
+    reply.header('cross-origin-resource-policy', 'same-origin');
+    if (config.nodeEnv === 'production') {
+      reply.header('strict-transport-security', 'max-age=31536000; includeSubDomains');
+    }
+  });
+
+  const allowedOrigins = config.corsOrigins;
+  const originOption =
+    allowedOrigins === true
+      ? true
+      : (origin: string | undefined, callback: (error: Error | null, allow: boolean) => void) => {
+          callback(null, !origin || allowedOrigins.includes(origin));
+        };
+
   await app.register(cors, {
-    origin: true,
+    origin: originOption,
     methods: ['GET', 'POST', 'PATCH', 'DELETE', 'OPTIONS'],
     allowedHeaders: ['Content-Type', 'Authorization', 'Idempotency-Key', 'X-Signature', 'Last-Event-ID'],
     exposedHeaders: ['idempotent-replayed', 'retry-after'],

@@ -4,6 +4,7 @@ import { config } from '../../config.js';
 import { sql } from '../../db/pool.js';
 import { AppError, errorResponses } from '../../lib/errors.js';
 import { requestHash } from '../../lib/hash.js';
+import { enforceRateLimit } from '../../lib/rate-limit.js';
 import { verifyWebhookSignature } from '../../lib/signature.js';
 import { parsePaymentEvent, processPaymentEvent } from './service.js';
 
@@ -33,6 +34,7 @@ export async function paymentRoutes(app: FastifyInstance): Promise<void> {
         },
       },
       async (request, reply) => {
+        enforceRateLimit(reply, `payments:webhook:${request.ip}`, 600, 60_000);
         const raw = Buffer.isBuffer(request.body)
           ? request.body
           : Buffer.from(typeof request.body === 'string' ? request.body : '', 'utf8');

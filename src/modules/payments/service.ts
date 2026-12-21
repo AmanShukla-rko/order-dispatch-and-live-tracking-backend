@@ -28,8 +28,8 @@ export function parsePaymentEvent(value: unknown): PaymentEventInput {
   if (typeof body.id !== 'string' || body.id.length < 1 || body.id.length > 200) {
     throw new AppError(400, 'VALIDATION_ERROR', 'Webhook id must be a non-empty string');
   }
-  if (typeof body.type !== 'string') {
-    throw new AppError(400, 'VALIDATION_ERROR', 'Webhook type must be a string');
+  if (typeof body.type !== 'string' || body.type.length < 1 || body.type.length > 100) {
+    throw new AppError(400, 'VALIDATION_ERROR', 'Webhook type must be a string of at most 100 characters');
   }
   if (!data || typeof data !== 'object' || Array.isArray(data)) {
     throw new AppError(400, 'VALIDATION_ERROR', 'Webhook data must be an object');
@@ -37,8 +37,13 @@ export function parsePaymentEvent(value: unknown): PaymentEventInput {
   if (typeof data.order_id !== 'string' || !isUuid(data.order_id)) {
     throw new AppError(400, 'VALIDATION_ERROR', 'data.order_id must be a valid order id');
   }
-  if (typeof data.amount !== 'number' || !Number.isInteger(data.amount) || data.amount < 0) {
-    throw new AppError(400, 'VALIDATION_ERROR', 'data.amount must be a non-negative integer in minor units');
+  if (
+    typeof data.amount !== 'number' ||
+    !Number.isInteger(data.amount) ||
+    data.amount < 0 ||
+    data.amount > 2_147_483_647
+  ) {
+    throw new AppError(400, 'VALIDATION_ERROR', 'data.amount must be an integer in minor units');
   }
   return { id: body.id, type: body.type, data: { order_id: data.order_id, amount: data.amount } };
 }

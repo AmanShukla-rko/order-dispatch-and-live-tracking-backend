@@ -298,7 +298,12 @@ async function main(): Promise<void> {
     console.log(`[sim] support (location): ${locationAnswer.answer}`);
     console.log(`[sim] support (delay): ${delayAnswer.delay.reason} - ${delayAnswer.answer.slice(0, 160)}`);
 
-    const adminToken = await signToken({ userId: randomUUID(), role: 'admin', actorId: randomUUID(), name: 'Simulator Admin' });
+    const [simAdmin] = await sql<{ id: string }[]>`
+      INSERT INTO users (role, name, email)
+      VALUES ('admin', 'Simulator Admin', ${`sim-admin-${randomUUID()}@tomato.local`})
+      RETURNING id
+    `;
+    const adminToken = await signToken({ userId: simAdmin.id, role: 'admin', actorId: simAdmin.id, name: 'Simulator Admin' });
     const audit = await must('/api/ops/audit', { method: 'GET', headers: { authorization: `Bearer ${adminToken}` } });
     assert.deepEqual(audit.violations, [], 'dispatch invariants were violated');
     const delays = await must('/api/ops/delays', { method: 'GET', headers: { authorization: `Bearer ${adminToken}` } });

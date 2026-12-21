@@ -6,6 +6,7 @@ import { sql } from '../../db/pool.js';
 import { AppError, errorResponses } from '../../lib/errors.js';
 import { signToken } from '../../lib/auth.js';
 import { jitterPoint, roundCoord, type Point } from '../../lib/geo.js';
+import { enforceRateLimit } from '../../lib/rate-limit.js';
 import { seedDefaultMenu } from '../restaurants/menu.js';
 
 const Near = Type.Object({ lat: Type.Number({ minimum: -90, maximum: 90 }), lng: Type.Number({ minimum: -180, maximum: 180 }) });
@@ -44,8 +45,9 @@ export async function evalRoutes(app: FastifyInstance): Promise<void> {
         response: errorResponses,
       },
     },
-    async (request) => {
+    async (request, reply) => {
       if (!config.enableEval) throw new AppError(404, 'NOT_FOUND', 'Resource not found');
+      enforceRateLimit(reply, `eval:actors:${request.ip}`, 30, 60_000);
       const body = request.body as {
         riders: number;
         restaurants: number;

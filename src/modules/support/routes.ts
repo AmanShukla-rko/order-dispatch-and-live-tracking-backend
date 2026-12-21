@@ -1,7 +1,7 @@
 import { Type } from '@sinclair/typebox';
 import type { FastifyInstance } from 'fastify';
 import { sql } from '../../db/pool.js';
-import { errorResponses } from '../../lib/errors.js';
+import { AppError, errorResponses } from '../../lib/errors.js';
 import { authenticate, requireRole } from '../../lib/auth.js';
 import { enforceRateLimit } from '../../lib/rate-limit.js';
 import { runSupportAgent } from './agent.js';
@@ -13,7 +13,9 @@ const AskBody = Type.Object(
       maxLength: 1000,
       description: 'Natural-language question such as "where is my order?" or "why is it late?"',
     }),
-    order_id: Type.Optional(Type.String({ description: 'Order to inspect. If omitted, the latest active order is used for customers.' })),
+    order_id: Type.Optional(
+      Type.String({ maxLength: 100, description: 'Order to inspect. If omitted, the latest active order is used for customers.' }),
+    ),
   },
   { additionalProperties: true },
 );
@@ -39,13 +41,7 @@ export async function supportRoutes(app: FastifyInstance): Promise<void> {
       const body = request.body as { question: string; order_id?: string };
       const question = body.question.trim();
       if (!question) {
-        return reply.code(400).send({
-          error: {
-            code: 'VALIDATION_ERROR',
-            message: 'question must not be empty',
-            request_id: request.id,
-          },
-        });
+        throw new AppError(400, 'VALIDATION_ERROR', 'question must not be empty');
       }
       return runSupportAgent(sql, user, question, body.order_id);
     },

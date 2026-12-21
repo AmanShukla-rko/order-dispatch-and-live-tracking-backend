@@ -60,11 +60,22 @@ The limitation is intent coverage: location and delay questions are handled well
 
 If this grew further I would add load tests around concurrent order creation and offer acceptance, and property-based tests for the counter invariants.
 
+## Auth and API hardening
+
+Passwords use scrypt with per-user random salts; hashing and verification run asynchronously so a burst of logins or registrations does not block the HTTP event loop. Stored hash strings are parsed and validated before comparison, and unknown-account logins still perform a dummy verification to reduce timing differences.
+
+Access tokens are short-lived JWTs with `jti` and `ver` claims. Protected routes do not trust token claims alone: `authenticate` reloads the user and role profile from Postgres and compares role, actor id and `token_version`. That database check is deliberate — it makes role changes, account deletion, logout and password changes take effect immediately at the cost of one small indexed lookup per protected request.
+
+Refresh tokens are opaque 256-bit random values stored only as SHA-256 hashes, grouped into rotation families. Each refresh rotates the token inside a row-locked transaction; presenting an already-used token revokes the active tokens in that family, which limits replay after theft. Logout and password change bump `users.token_version` and revoke all refresh tokens for the user.
+
+The API sets baseline security headers on every response, redacts query-string tokens from request logs, bounds validation/rate-limit inputs, and caps in-process rate-limit buckets and SSE subscribers so memory cannot grow without limit. CORS is closed by default in production and configurable through `CORS_ORIGINS`; `TRUST_PROXY` is off unless explicitly enabled behind a known proxy.
+
 ## Known limitations / next steps
 
 - No frontend; the UI is Swagger at `/docs` and the JSON API.
-- Rate limiting is in-process, so multiple instances would need a shared limiter or edge limits.
-- CORS is permissive for local/demo use and should be restricted before a public deployment.
+- Rate limiting is in-process, so multiple instances would need a shared limiter or edge limits. The limiter and SSE subscriber cap are per process and reset on restart.
+- Access-token validation performs one database lookup per protected request; a high-read deployment could cache session data at the cost of slower revocation.
+- Refresh-token rows are retained for rotation/reuse detection; an operator should periodically purge old revoked/expired rows if volume grows.
 - `ENABLE_EVAL` exposes actor creation; it is disabled by default in production, and the server refuses to start without explicit secrets there.
 - Dispatch is single-city/simple radius based; geospatial indexing is PostGIS `geography` with a GiST index, which is fine for the current scale.
 - Push notifications, restaurant/rider mobile apps, refund execution, and menu management endpoints were out of scope for the brief.

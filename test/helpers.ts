@@ -40,7 +40,7 @@ export async function resetDb(): Promise<void> {
     TRUNCATE TABLE
       delay_classifications, payment_events, payments, order_events, assignments, offers,
       order_items, orders, jobs, idempotency_keys, rider_locations, riders, menu_items,
-      restaurants, customers, users
+      restaurants, customers, refresh_tokens, users
     RESTART IDENTITY CASCADE
   `;
 }

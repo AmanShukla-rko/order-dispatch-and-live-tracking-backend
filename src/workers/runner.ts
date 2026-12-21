@@ -7,6 +7,7 @@ type LogFn = (message: string, error?: unknown) => void;
 export class WorkerRunner {
   private running = false;
   private busy = false;
+  private sweeping = false;
   private pendingKick = false;
   private pollTimer: NodeJS.Timeout | null = null;
   private offlineTimer: NodeJS.Timeout | null = null;
@@ -32,7 +33,7 @@ export class WorkerRunner {
   }
 
   kick(): void {
-    if (!this.running && this.pollTimer !== null) return;
+    if (!this.running) return;
     if (this.busy) {
       this.pendingKick = true;
       return;
@@ -55,7 +56,13 @@ export class WorkerRunner {
   }
 
   private sweep(): void {
-    sweepOfflineRiders(this.db).catch((error) => this.log('offline sweep failed', error));
+    if (!this.running || this.sweeping) return;
+    this.sweeping = true;
+    sweepOfflineRiders(this.db)
+      .catch((error) => this.log('offline sweep failed', error))
+      .finally(() => {
+        this.sweeping = false;
+      });
   }
 
   async processOnce(): Promise<number> {

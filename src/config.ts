@@ -5,8 +5,11 @@ export interface AppConfig {
   port: number;
   host: string;
   databaseUrl: string;
+  trustProxy: boolean;
+  corsOrigins: string[] | true;
   jwtSecret: string;
   jwtTtlSeconds: number;
+  refreshTtlSeconds: number;
   paymentWebhookSecret: string;
   webhookToleranceSeconds: number;
   enableEval: boolean;
@@ -60,6 +63,16 @@ function str(name: string, fallback: string): string {
   return value === undefined || value === '' ? fallback : value;
 }
 
+function corsOrigins(nodeEnv: string): string[] | true {
+  const raw = process.env.CORS_ORIGINS;
+  if (raw === undefined || raw.trim() === '') return nodeEnv === 'production' ? [] : true;
+  if (raw.trim() === '*') return true;
+  return raw
+    .split(',')
+    .map((origin) => origin.trim())
+    .filter(Boolean);
+}
+
 export function loadConfig(): AppConfig {
   const nodeEnv = str('NODE_ENV', 'development');
   const production = nodeEnv === 'production';
@@ -73,8 +86,11 @@ export function loadConfig(): AppConfig {
     port: int('PORT', 3000, 1, 65535),
     host: str('HOST', '0.0.0.0'),
     databaseUrl: str('DATABASE_URL', 'postgres://postgres@127.0.0.1:54329/tomato'),
+    trustProxy: bool('TRUST_PROXY', false),
+    corsOrigins: corsOrigins(nodeEnv),
     jwtSecret,
     jwtTtlSeconds: int('JWT_TTL_SECONDS', 86_400, 60, 30 * 86_400),
+    refreshTtlSeconds: int('REFRESH_TTL_SECONDS', 30 * 86_400, 300, 90 * 86_400),
     paymentWebhookSecret,
     webhookToleranceSeconds: int('WEBHOOK_TOLERANCE_SECONDS', 300, 30, 3600),
     enableEval: bool('ENABLE_EVAL', nodeEnv !== 'production'),

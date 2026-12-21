@@ -2,6 +2,7 @@ import { Type } from '@sinclair/typebox';
 import type { FastifyInstance } from 'fastify';
 import { sql } from '../../db/pool.js';
 import { errorResponses, notFound } from '../../lib/errors.js';
+import { enforceRateLimit } from '../../lib/rate-limit.js';
 import { isUuid } from '../orders/service.js';
 
 const IdParams = Type.Object({ id: Type.String() });
@@ -16,7 +17,9 @@ export async function restaurantRoutes(app: FastifyInstance): Promise<void> {
         response: errorResponses,
       },
     },
-    async () => {
+    async (request, reply) => {
+      enforceRateLimit(reply, `restaurants:list:${request.ip}`, 600, 60_000);
+      reply.header('cache-control', 'public, max-age=15, stale-while-revalidate=30');
       const restaurants = await sql`
         SELECT id, name, lat, lng, address, prep_time_seconds, created_at
         FROM restaurants ORDER BY name ASC LIMIT 200
@@ -35,7 +38,9 @@ export async function restaurantRoutes(app: FastifyInstance): Promise<void> {
         response: errorResponses,
       },
     },
-    async (request) => {
+    async (request, reply) => {
+      enforceRateLimit(reply, `restaurants:menu:${request.ip}`, 600, 60_000);
+      reply.header('cache-control', 'public, max-age=15, stale-while-revalidate=30');
       const { id } = request.params as { id: string };
       if (!isUuid(id)) throw notFound('Restaurant');
       const [restaurant] = await sql`

@@ -9,24 +9,32 @@ import { ORDER_STATUSES, type OrderStatus } from './state.js';
 import { createOrder, getOrderDetail, type OrderDetail } from './service.js';
 import { changeOrderStatus } from './status.js';
 
-const IdParams = Type.Object({ id: Type.String() });
+const IdParams = Type.Object({ id: Type.String({ minLength: 1, maxLength: 100 }) });
 
 const OrderCreateBody = Type.Object(
   {
-    restaurant_id: Type.Optional(Type.String({ description: 'Restaurant profile id' })),
-    restaurantId: Type.Optional(Type.String({ description: 'Alias for restaurant_id' })),
+    restaurant_id: Type.Optional(Type.String({ maxLength: 100, description: 'Restaurant profile id' })),
+    restaurantId: Type.Optional(Type.String({ maxLength: 100, description: 'Alias for restaurant_id' })),
     items: Type.Optional(
       Type.Array(Type.Any(), {
+        maxItems: 50,
         description:
           'Menu items as {menu_item_id|id, quantity} or custom items as {name, price, quantity}. Prices are integers in paise.',
       }),
     ),
     dropoff: Type.Optional(
-      Type.Object({ lat: Type.Number(), lng: Type.Number(), address: Type.Optional(Type.String()) }, { additionalProperties: true }),
+      Type.Object(
+        {
+          lat: Type.Number({ minimum: -90, maximum: 90 }),
+          lng: Type.Number({ minimum: -180, maximum: 180 }),
+          address: Type.Optional(Type.String({ maxLength: 300 })),
+        },
+        { additionalProperties: true },
+      ),
     ),
     delivery: Type.Optional(Type.Any({ description: 'Alias for dropoff' })),
-    dropoff_lat: Type.Optional(Type.Number()),
-    dropoff_lng: Type.Optional(Type.Number()),
+    dropoff_lat: Type.Optional(Type.Number({ minimum: -90, maximum: 90 })),
+    dropoff_lng: Type.Optional(Type.Number({ minimum: -180, maximum: 180 })),
   },
   { additionalProperties: true },
 );
@@ -120,8 +128,9 @@ export function orderRoutes(app: FastifyInstance, hub: OrderHub): void {
         response: errorResponses,
       },
     },
-    async (request) => {
+    async (request, reply) => {
       const user = await authenticate(request);
+      enforceRateLimit(reply, `orders:get:${user.userId}`, 600, 60_000);
       const { id } = request.params as { id: string };
       return getAccessibleOrder(user, id);
     },
@@ -143,7 +152,7 @@ export function orderRoutes(app: FastifyInstance, hub: OrderHub): void {
     },
     async (request, reply) => {
       const user = await authenticate(request);
-      enforceRateLimit(reply, `orders:status:${user.userId}`, 100_000, 60_000);
+      enforceRateLimit(reply, `orders:status:${user.userId}`, 600, 60_000);
       const { id } = request.params as { id: string };
       const body = request.body as { status: OrderStatus; reason?: string };
       return changeOrderStatus(sql, user, id, body.status, body.reason);
@@ -166,6 +175,10 @@ export function orderRoutes(app: FastifyInstance, hub: OrderHub): void {
     },
     async (request, reply) => {
       const user = await authenticate(request, { allowQueryToken: true });
+      enforceRateLimit(reply, `orders:track:${user.userId}`, 120, 60_000);
+      if (!hub.canAcceptSubscriber()) {
+        throw new AppError(503, 'TRACKING_CAPACITY', 'Too many active tracking streams; try again shortly');
+      }
       const { id } = request.params as { id: string };
       const detail = await getAccessibleOrder(user, id);
 

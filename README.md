@@ -6,6 +6,7 @@ No Redis, message broker, or LLM is used. PostgreSQL (with PostGIS) is the singl
 
 ## Features
 
+- **Auth** – scrypt password hashing (off the event loop), JWT access tokens with `jti`/`ver` checked against the database on every protected request, rotating refresh tokens with family reuse detection, and instant session invalidation on logout or password change.
 - **Orders** – server-priced orders in integer paise, idempotent creation, strict lifecycle state machine, cancellation with refund state, full audit trail in `order_events`.
 - **Payments** – HMAC-SHA256 webhook verification over the raw body, timestamp tolerance, deduplicated event ids, amount checks, and late-payment refund handling.
 - **Dispatch** – durable job queue using `SELECT ... FOR UPDATE SKIP LOCKED`, nearest-online-rider offers with PostGIS distance, 30 second offer TTL, automatic reassignment, rider capacity accounting, and an offline sweep for silent riders.
@@ -96,7 +97,10 @@ All configuration is environment-based; see `.env.example` for defaults.
 | `TEST_DATABASE_URL` | test DB URL | Used only by integration tests |
 | `RUN_MIGRATIONS` | `true` | Apply migrations during server startup |
 | `JWT_SECRET` | dev default | Required in production |
-| `JWT_TTL_SECONDS` | `86400` | Token lifetime |
+| `JWT_TTL_SECONDS` | `86400` | Access-token lifetime (seconds) |
+| `REFRESH_TTL_SECONDS` | `2592000` | Refresh-token lifetime (30 days, seconds) |
+| `TRUST_PROXY` | `false` | Trust `X-Forwarded-*` headers; enable only behind a proxy you control |
+| `CORS_ORIGINS` | dev: reflect any; prod: none | Comma-separated browser origins allowed by CORS; `*` allows any (not for production) |
 | `PAYMENT_WEBHOOK_SECRET` | `whsec_aiopen_r2_test` in non-prod | Must be `whsec_aiopen_r2_test` for deployments using the provided webhook secret |
 | `WEBHOOK_TOLERANCE_SECONDS` | `300` | Allowed clock skew for `X-Signature` timestamps |
 | `WORKER_ENABLED` | `true` | Run dispatch jobs inside this process |
@@ -130,10 +134,12 @@ Interactive schemas live in Swagger at `/docs`; [`docs/API.md`](docs/API.md) has
 
 | Method & path | Auth | Purpose |
 | --- | --- | --- |
-| `POST /api/auth/register` | none | Register a customer, restaurant or rider; returns a JWT |
-| `POST /api/auth/login` | none | Log in |
+| `POST /api/auth/register` | none | Register a customer, restaurant or rider; returns access + refresh tokens |
+| `POST /api/auth/login` | none | Log in; returns access + refresh tokens |
+| `POST /api/auth/refresh` | refresh token | Rotate a refresh token; old token reuse revokes the session family |
+| `POST /api/auth/logout` | any | Revoke the current session (increments token version and revokes refresh tokens) |
 | `GET /api/auth/me` | any | Authenticated user and role profile |
-| `POST /api/auth/password` | any | Change password |
+| `POST /api/auth/password` | any | Change password; invalidates existing access and refresh tokens |
 | `GET /api/restaurants` | none | List restaurants |
 | `GET /api/restaurants/:id/menu` | none | Menu for a restaurant |
 | `POST /api/orders` | customer | Place an order (requires `Idempotency-Key`) |
@@ -277,9 +283,10 @@ src/
     pool.ts              postgres.js client + Db/Tx/Queryable types
     migrate.ts           Advisory-locked migration runner
     migrations/001_init.sql
-  lib/                   Errors, auth (JWT/scrypt), geo, ETA model, webhook signatures, hashing, rate limits
+    migrations/002_security_hardening.sql
+  lib/                   Errors, auth (JWT/scrypt/session checks), geo, ETA model, webhook signatures, hashing, rate limits
   modules/
-    auth/                Registration, login, profile, password
+    auth/                Registration, login, refresh rotation, logout, profile, password
     restaurants/         Discovery, menus, default menu seed
     orders/              Pricing/idempotency, state machine, detail + ETA, routes, SSE
     dispatch/            Candidate selection, offers, accept, location ingest, expiry/offline sweeps
@@ -307,10 +314,10 @@ Design notes:
 ```bash
 npm test                 # 20 unit tests
 npm run test:integration # integration suites (real Postgres/PostGIS)
-npm run test:all         # 62 tests total
+npm run test:all         # 68 tests total
 ```
 
-Integration suites cover auth and order lifecycle/idempotency, payment webhook verification and refunds, dispatch offers/capacity/expiry/offline/concurrency, SSE tracking/resume, support agent grounding and ops endpoints. They run sequentially (`--no-file-parallelism`) because each suite resets the test database.
+Integration suites cover auth and order lifecycle/idempotency, payment webhook verification and refunds, dispatch offers/capacity/expiry/offline/concurrency, SSE tracking/resume, support agent grounding, ops endpoints, and security regressions (refresh rotation/reuse, logout/password invalidation, token-claim mismatch, security headers/CORS, input bounds). They run sequentially (`--no-file-parallelism`) because each suite resets the test database.
 
 The database URL for tests comes from `TEST_DATABASE_URL` (fallback `postgres://postgres@127.0.0.1:54329/tomato_test`; `.env` is loaded if present). Vitest sets `NODE_ENV=test`, disables rate limits and the background worker, enables eval routes and silences logs.
 
@@ -334,11 +341,13 @@ Useful environment overrides: `SIM_ORDERS` (1–200, default 12). It requires `E
 
 ## Security notes
 
-- Passwords are hashed with scrypt and random salts; JWTs are HS256 with issuer/audience/lifetime checks.
-- Webhook verification uses timing-safe HMAC comparison over the raw request bytes and rejects stale timestamps.
+- Passwords are hashed with scrypt and random salts (hashing runs off the event loop); stored hashes are validated before comparison and timing is equalised for unknown accounts.
+- JWTs are HS256 with issuer/audience/lifetime, `jti` and `ver` claims. Every protected request re-checks the user, role, actor profile and `token_version` in the database, so role/actor changes and logout/password change invalidate tokens immediately. Refresh tokens are opaque, stored only as SHA-256 hashes, rotated on use, and family reuse revokes the session.
+- Response hardening headers are set on every request (`X-Content-Type-Options`, `X-Frame-Options`, `Referrer-Policy`, `Permissions-Policy`, COOP/CORP; HSTS in production). Request logs redact `token`/`access_token` query parameters.
+- Webhook verification uses timing-safe HMAC comparison over the raw request bytes, bounds timestamps and payload fields, and rejects stale timestamps.
 - Order access checks apply to detail, tracking and support lookups; customers cannot inspect other customers' orders.
-- Rate limits are applied in-process per actor/IP for auth, order creation, location ingest, offers/accept and support.
-- `ENABLE_EVAL`, `SURGE_ENABLED` and `RATE_LIMIT_ENABLED` are explicit switches; do not enable eval in production. CORS is permissive (`origin: true`) for local/demo use — restrict it before exposing the API publicly.
+- Rate limits are applied in-process per actor/IP for auth, order creation, location ingest, offers/accept, support, discovery, ops and eval, with a bounded number of limiter buckets. SSE subscriptions are capped per process (`503 TRACKING_CAPACITY` when full).
+- `ENABLE_EVAL`, `SURGE_ENABLED` and `RATE_LIMIT_ENABLED` are explicit switches; do not enable eval in production. `TRUST_PROXY` defaults to `false`. Production CORS denies cross-origin requests unless `CORS_ORIGINS` is configured; non-production reflects any origin for local/demo convenience.
 
 ## License
 

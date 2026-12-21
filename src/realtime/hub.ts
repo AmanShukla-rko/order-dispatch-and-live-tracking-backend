@@ -169,8 +169,11 @@ export class OrderSubscriber {
   }
 }
 
+const MAX_SUBSCRIBERS = 10_000;
+
 export class OrderHub {
   private readonly subscribers = new Map<string, Set<OrderSubscriber>>();
+  private subscriberCount = 0;
   private listener: ReturnType<typeof postgres> | null = null;
   private dispatchWake: (() => void) | null = null;
 
@@ -195,14 +198,19 @@ export class OrderHub {
   }
 
   async stop(): Promise<void> {
-    for (const set of this.subscribers.values()) {
+    for (const set of [...this.subscribers.values()]) {
       for (const subscriber of [...set]) subscriber.close();
     }
     this.subscribers.clear();
+    this.subscriberCount = 0;
     if (this.listener) {
       await this.listener.end({ timeout: 5 }).catch(() => {});
       this.listener = null;
     }
+  }
+
+  canAcceptSubscriber(): boolean {
+    return this.subscriberCount < MAX_SUBSCRIBERS;
   }
 
   addSubscriber(subscriber: OrderSubscriber): void {
@@ -211,13 +219,16 @@ export class OrderHub {
       set = new Set();
       this.subscribers.set(subscriber.orderId, set);
     }
-    set.add(subscriber);
+    if (!set.has(subscriber)) {
+      set.add(subscriber);
+      this.subscriberCount += 1;
+    }
   }
 
   remove(subscriber: OrderSubscriber): void {
     const set = this.subscribers.get(subscriber.orderId);
     if (!set) return;
-    set.delete(subscriber);
+    if (set.delete(subscriber)) this.subscriberCount = Math.max(0, this.subscriberCount - 1);
     if (set.size === 0) this.subscribers.delete(subscriber.orderId);
   }
 
