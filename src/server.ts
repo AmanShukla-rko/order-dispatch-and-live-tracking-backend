@@ -38,7 +38,7 @@ async function main(): Promise<void> {
   process.once('SIGTERM', () => void shutdown('SIGTERM'));
 
   try {
-    await app.listen({ port: config.port, host: config.host });
+    await app.listen({ port: config.port, host: config.host, backlog: 4096 });
     app.log.info(
       {
         docs: `http://localhost:${config.port}/docs`,

@@ -10,6 +10,7 @@ import { signWebhook } from '../lib/signature.js';
 import { WorkerRunner } from '../workers/runner.js';
 
 const ORDERS = Number(process.env.SIM_ORDERS ?? 12);
+const RIDERS_OVERRIDE = process.env.SIM_RIDERS === undefined ? null : Number(process.env.SIM_RIDERS);
 const NEAR: Point = { lat: 12.9716, lng: 77.5946 };
 
 interface RiderActor {
@@ -26,6 +27,21 @@ function sleep(ms: number): Promise<void> {
   return new Promise((resolve) => setTimeout(resolve, ms));
 }
 
+async function mapLimit<T, R>(items: T[], limit: number, fn: (item: T, index: number) => Promise<R>): Promise<R[]> {
+  const results = new Array<R>(items.length);
+  let next = 0;
+  const workers = Array.from({ length: Math.min(limit, items.length) }, async () => {
+    for (;;) {
+      const index = next;
+      next += 1;
+      if (index >= items.length) return;
+      results[index] = await fn(items[index], index);
+    }
+  });
+  await Promise.all(workers);
+  return results;
+}
+
 async function waitFor(check: () => boolean, timeoutMs: number, label: string): Promise<void> {
   const deadline = Date.now() + timeoutMs;
   while (Date.now() < deadline) {
@@ -37,7 +53,10 @@ async function waitFor(check: () => boolean, timeoutMs: number, label: string): 
 
 async function main(): Promise<void> {
   if (!config.enableEval) throw new Error('The simulator needs ENABLE_EVAL=true and must not run with NODE_ENV=production');
-  assert.ok(Number.isInteger(ORDERS) && ORDERS >= 1 && ORDERS <= 200, 'SIM_ORDERS must be between 1 and 200');
+  assert.ok(Number.isInteger(ORDERS) && ORDERS >= 1 && ORDERS <= 500, 'SIM_ORDERS must be between 1 and 500');
+  if (RIDERS_OVERRIDE !== null) {
+    assert.ok(Number.isInteger(RIDERS_OVERRIDE) && RIDERS_OVERRIDE >= 2 && RIDERS_OVERRIDE <= 500, 'SIM_RIDERS must be between 2 and 500');
+  }
 
   const applied = await runMigrations(config.databaseUrl);
   if (applied.length > 0) console.log(`[sim] applied migrations: ${applied.join(', ')}`);
@@ -46,7 +65,7 @@ async function main(): Promise<void> {
   const worker = new WorkerRunner(sql);
   hub.setDispatchWake(() => worker.wake());
   worker.start();
-  await app.listen({ port: 0, host: '127.0.0.1' });
+  await app.listen({ port: 0, host: '127.0.0.1', backlog: 4096 });
   const address = app.server.address();
   if (!address || typeof address === 'string') throw new Error('expected TCP address');
   const base = `http://127.0.0.1:${address.port}`;
@@ -89,13 +108,14 @@ async function main(): Promise<void> {
 
   try {
     console.log(`[sim] API listening on ${base}`);
-    const riderCount = Math.max(2, Math.ceil(ORDERS / 2) + 1);
+    const riderCount = RIDERS_OVERRIDE ?? Math.max(2, Math.ceil(ORDERS / 2) + 1);
+    const riderCapacity = Math.min(20, Math.max(2, Math.ceil(ORDERS / riderCount)));
     const actors = (await must('/api/eval/actors', jsonInit('POST', null, {
       riders: riderCount,
       restaurants: 3,
       customers: 3,
       near: NEAR,
-      rider_capacity: 2,
+      rider_capacity: riderCapacity,
     }))) as { riders: RiderActor[]; restaurants: SimpleActor[]; customers: SimpleActor[] };
     const riderById = new Map(actors.riders.map((rider) => [rider.id, rider]));
     console.log(`[sim] actors: ${actors.riders.length} riders, ${actors.restaurants.length} restaurants, ${actors.customers.length} customers`);
@@ -151,25 +171,21 @@ async function main(): Promise<void> {
     }
     console.log(`[sim] placed ${orders.length} orders (${keys.size} idempotency keys, ${Math.ceil(orders.length / 4)} replayed)`);
 
-    const paid = await Promise.all(
-      orders.map(async (order) => {
-        const event = { id: `evt_sim_${randomUUID()}`, type: 'payment.succeeded', data: { order_id: order.id, amount: order.total } };
-        const raw = JSON.stringify(event);
-        return api('/api/payments/webhook', {
-          method: 'POST',
-          headers: { 'content-type': 'application/json', 'x-signature': signWebhook(config.paymentWebhookSecret, Math.floor(Date.now() / 1000), raw) },
-          body: raw,
-        });
-      }),
-    );
+    const paid = await mapLimit(orders, 50, async (order) => {
+      const event = { id: `evt_sim_${randomUUID()}`, type: 'payment.succeeded', data: { order_id: order.id, amount: order.total } };
+      const raw = JSON.stringify(event);
+      return api('/api/payments/webhook', {
+        method: 'POST',
+        headers: { 'content-type': 'application/json', 'x-signature': signWebhook(config.paymentWebhookSecret, Math.floor(Date.now() / 1000), raw) },
+        body: raw,
+      });
+    });
     assert.ok(paid.every((result) => result.status === 200 && result.body.processed === true), 'every payment should be processed');
 
-    await Promise.all(
-      orders.map(async (order) => {
-        await must(`/api/orders/${order.id}/status`, jsonInit('POST', order.restaurantToken, { status: 'ACCEPTED' }));
-        await must(`/api/orders/${order.id}/status`, jsonInit('POST', order.restaurantToken, { status: 'READY' }));
-      }),
-    );
+    await mapLimit(orders, 50, async (order) => {
+      await must(`/api/orders/${order.id}/status`, jsonInit('POST', order.restaurantToken, { status: 'ACCEPTED' }));
+      await must(`/api/orders/${order.id}/status`, jsonInit('POST', order.restaurantToken, { status: 'READY' }));
+    });
     console.log('[sim] all orders paid, accepted and marked READY');
 
     const sample = orders[0];
@@ -204,11 +220,14 @@ async function main(): Promise<void> {
     const assigned = new Set<string>();
     const offersSeen = new Set<string>();
     const acceptedBy = new Map<string, string>();
-    const acceptDeadline = Date.now() + 20_000;
+    const acceptDeadline = Date.now() + 60_000;
     while (assigned.size < orders.length && Date.now() < acceptDeadline) {
       const pendingOffers: Array<{ rider: RiderActor; offerId: string; orderId: string }> = [];
-      for (const rider of actors.riders) {
-        const result = await api(`/api/riders/${rider.id}/offers`, { method: 'GET', headers: { authorization: `Bearer ${rider.token}` } });
+      const riderOffers = await mapLimit(actors.riders, 50, async (rider) => ({
+        rider,
+        result: await api(`/api/riders/${rider.id}/offers`, { method: 'GET', headers: { authorization: `Bearer ${rider.token}` } }),
+      }));
+      for (const { rider, result } of riderOffers) {
         if (result.status !== 200) continue;
         for (const offer of result.body.offers as Array<{ offer_id: string; order_id: string }>) {
           if (assigned.has(offer.order_id)) continue;
@@ -216,17 +235,15 @@ async function main(): Promise<void> {
         }
       }
       let acceptedNow = 0;
-      await Promise.all(
-        pendingOffers.map(async ({ rider, offerId, orderId }) => {
-          offersSeen.add(offerId);
-          const result = await api(`/api/riders/${rider.id}/offers/${offerId}/accept`, jsonInit('POST', rider.token, {}));
-          if (result.status === 200) {
-            assigned.add(orderId);
-            acceptedBy.set(orderId, rider.id);
-            acceptedNow += 1;
-          }
-        }),
-      );
+      await mapLimit(pendingOffers, 50, async ({ rider, offerId, orderId }) => {
+        offersSeen.add(offerId);
+        const result = await api(`/api/riders/${rider.id}/offers/${offerId}/accept`, jsonInit('POST', rider.token, {}));
+        if (result.status === 200) {
+          assigned.add(orderId);
+          acceptedBy.set(orderId, rider.id);
+          acceptedNow += 1;
+        }
+      });
       if (assigned.size >= orders.length) break;
       if (acceptedNow === 0) await sleep(100);
     }
@@ -258,7 +275,7 @@ async function main(): Promise<void> {
       await must(`/api/orders/${order.id}/status`, jsonInit('POST', rider.token, { status: 'DELIVERED' }));
     };
 
-    await Promise.all(orders.map((order) => deliverOrder(order)));
+    await mapLimit(orders, 50, (order) => deliverOrder(order));
     await waitFor(() => sseText.includes('"to":"DELIVERED"'), 5_000, 'SSE DELIVERED event');
     await sleep(150);
     sseController.abort();
@@ -309,8 +326,8 @@ async function main(): Promise<void> {
     const delays = await must('/api/ops/delays', { method: 'GET', headers: { authorization: `Bearer ${adminToken}` } });
     const classifiedIds = new Set(delays.orders.map((entry: { order_id: string }) => entry.order_id));
     assert.ok(orders.every((order) => classifiedIds.has(order.id)), 'the delays dashboard missed some simulated orders');
-    const delivered = await Promise.all(
-      orders.map((order) => must(`/api/orders/${order.id}`, { method: 'GET', headers: { authorization: `Bearer ${order.customerToken}` } })),
+    const delivered = await mapLimit(orders, 50, (order) =>
+      must(`/api/orders/${order.id}`, { method: 'GET', headers: { authorization: `Bearer ${order.customerToken}` } }),
     );
     assert.ok(delivered.every((detail) => detail.status === 'DELIVERED'), 'not every order reached DELIVERED');
     assert.ok(delivered.every((detail) => detail.rider_id !== null), 'not every delivered order kept its rider reference');

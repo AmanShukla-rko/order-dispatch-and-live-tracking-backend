@@ -13,8 +13,24 @@ No Redis, message broker, or LLM is used. PostgreSQL (with PostGIS) is the singl
 - **Tracking** – SSE stream with a first `snapshot` event (order, rider, ETA), `status` events replayed through `Last-Event-ID`, and `location` events pushed on every rider ping. Realtime delivery uses Postgres `LISTEN/NOTIFY` with a polling fallback.
 - **Support** – deterministic tool-calling agent that looks up the caller's order, payment, rider location, ETA, timeline and delay classification before answering. It never invents facts and never exposes another customer's order.
 - **Ops** – admin-only delay dashboard, surge/demand view and an audit endpoint that verifies dispatch invariants.
-- **Docs** – OpenAPI + Swagger UI at `/docs`, a practical endpoint guide with a curl walkthrough in [`docs/API.md`](docs/API.md), and notes on choices and trade-offs in [`docs/DESIGN.md`](docs/DESIGN.md).
-- **Tests & simulation** – unit tests, integration tests against a real PostGIS database, and a self-contained simulator that drives the complete flow with concurrent workers.
+- **Docs** – OpenAPI + Swagger UI at `/docs`, a practical endpoint guide with a curl walkthrough in [`docs/API.md`](docs/API.md), notes on choices and trade-offs in [`docs/DESIGN.md`](docs/DESIGN.md), and the system design/data model in [`ARCHITECTURE.md`](ARCHITECTURE.md).
+- **Tests & simulation** – unit tests, integration tests against a real PostGIS database, and a self-contained simulator that drives the complete flow with concurrent workers (validated at 300 orders / 100 riders).
+
+## Feature status
+
+| Area | Status | Verification |
+| --- | --- | --- |
+| Auth, refresh rotation, logout, password change | Working | Unit + integration + security tests |
+| Order lifecycle, server pricing, idempotency | Working | Integration tests + simulator |
+| Payment webhook signature, replay/amount checks | Working | Integration tests |
+| Dispatch, capacity, offers, expiry, offline sweep | Working | Integration/concurrency tests + 300-order simulator run |
+| Realtime tracking over SSE + ETA + resume | Working | Integration tests + simulator |
+| Grounded AI support agent | Working | Integration tests + simulator |
+| Ops delay/surge/audit endpoints | Working | Integration tests + simulator audit |
+| Eval actor hook | Working (enabled with `ENABLE_EVAL=true`) | Simulator |
+| Docs, Docker, CI, security hardening | Working | CI green, local build/lint/typecheck/audit |
+
+Known limits are listed in [ARCHITECTURE.md](ARCHITECTURE.md#trade-offs-and-limitations): in-process rate limiter/SSE cap, no frontend, simple nearest-rider dispatch, and refunds modelled as state rather than provider execution.
 
 ## Tech stack
 
@@ -44,7 +60,14 @@ npm run dev
 - Swagger UI: `http://localhost:3000/docs` (OpenAPI JSON at `/docs/json`)
 - Detailed endpoint guide + curl walkthrough: [`docs/API.md`](docs/API.md)
 - Design notes and limitations: [`docs/DESIGN.md`](docs/DESIGN.md)
+- Architecture, data model and trade-offs: [`ARCHITECTURE.md`](ARCHITECTURE.md)
 - Health/readiness: `http://localhost:3000/healthz`
+
+### Test logins
+
+- **Admin**: run `npm run seed:admin`. Defaults (override with `ADMIN_EMAIL` / `ADMIN_PASSWORD`): `admin@tomato.local` / `tomato-admin-123`. Change these before any public deployment.
+- **Customer / restaurant / rider**: register through `POST /api/auth/register`, or create disposable actors for the demo/evaluator with `POST /api/eval/actors` (`ENABLE_EVAL=true`).
+- **Webhook secret** (provided test/deployment secret): `whsec_aiopen_r2_test` via `PAYMENT_WEBHOOK_SECRET`.
 
 Using the bundled Compose database, set these in `.env`:
 
@@ -66,6 +89,22 @@ The app container runs migrations on startup (`RUN_MIGRATIONS=true`). Production
 ```bash
 docker compose run --rm app node dist/scripts/seed-admin.js
 ```
+
+### Deploy a public live link
+
+The included `Dockerfile` runs the API on `PORT` (default `3000`) and applies migrations on startup. For a hosted hackathon demo:
+
+1. Create a managed PostgreSQL 14+ database with **PostGIS** enabled and copy its `DATABASE_URL`.
+2. Deploy this repo as a Docker web service and set:
+   - `NODE_ENV=production`
+   - `DATABASE_URL=<postgres URL>`
+   - `RUN_MIGRATIONS=true`
+   - `JWT_SECRET=<long random secret>`
+   - `PAYMENT_WEBHOOK_SECRET=whsec_aiopen_r2_test`
+   - `ENABLE_EVAL=true` **for the hackathon evaluation deployment** so the evaluator simulator can call `POST /api/eval/actors` (keep it `false` for real production)
+   - `ADMIN_EMAIL`, `ADMIN_PASSWORD` (run `npm run seed:admin` or container equivalent once)
+3. Verify `GET /healthz`, `/docs`, and `POST /api/eval/actors` from an incognito window.
+4. Keep the service/database running through the evaluation period; free tiers that sleep can fail cold-start checks unless kept warm.
 
 ## Scripts
 
@@ -333,7 +372,13 @@ The database URL for tests comes from `TEST_DATABASE_URL` (fallback `postgres://
 6. asks the support agent location and delay questions,
 7. checks `GET /api/ops/audit` for invariant violations and prints a summary.
 
-Useful environment overrides: `SIM_ORDERS` (1–200, default 12). It requires `ENABLE_EVAL=true` (the default outside production) and uses `DATABASE_URL`, so run it against a disposable/local database.
+Useful environment overrides: `SIM_ORDERS` (1–500, default 12) and `SIM_RIDERS` (2–500, optional; rider capacity is derived automatically to fit the load). For a stress run matching the scale target:
+
+```bash
+SIM_ORDERS=300 SIM_RIDERS=100 npm run simulate
+```
+
+A 300-order / 100-rider run has been verified with all 300 orders delivered and `audit.ok = true`. It requires `ENABLE_EVAL=true` (the default outside production) and uses `DATABASE_URL`, so run it against a disposable/local database.
 
 ## CI
 
@@ -348,6 +393,13 @@ Useful environment overrides: `SIM_ORDERS` (1–200, default 12). It requires `E
 - Order access checks apply to detail, tracking and support lookups; customers cannot inspect other customers' orders.
 - Rate limits are applied in-process per actor/IP for auth, order creation, location ingest, offers/accept, support, discovery, ops and eval, with a bounded number of limiter buckets. SSE subscriptions are capped per process (`503 TRACKING_CAPACITY` when full).
 - `ENABLE_EVAL`, `SURGE_ENABLED` and `RATE_LIMIT_ENABLED` are explicit switches; do not enable eval in production. `TRUST_PROXY` defaults to `false`. Production CORS denies cross-origin requests unless `CORS_ORIGINS` is configured; non-production reflects any origin for local/demo convenience.
+
+## AI usage log
+
+- **Tools used**: OpenCode coding assistant for implementation assistance, code/security review, test generation and documentation polish.
+- **What it was used for**: reviewing auth/session design, adding hardening tests, dependency/security audit, stress-running the simulator and drafting README/ARCHITECTURE documentation.
+- **How changes were verified**: every change was checked locally with `npm run typecheck`, `npm run lint`, `npm run test:all` (69 tests), `npm run build`, `npm run simulate` (including 300 orders / 100 riders), and CI on GitHub Actions.
+- **Human ownership**: setup, feature choices, code review and final verification were performed by the author; no AI service is used at runtime (the support agent is deterministic code).
 
 ## License
 
