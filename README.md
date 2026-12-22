@@ -314,7 +314,7 @@ Design notes:
 ```bash
 npm test                 # 20 unit tests
 npm run test:integration # integration suites (real Postgres/PostGIS)
-npm run test:all         # 68 tests total
+npm run test:all         # 69 tests total
 ```
 
 Integration suites cover auth and order lifecycle/idempotency, payment webhook verification and refunds, dispatch offers/capacity/expiry/offline/concurrency, SSE tracking/resume, support agent grounding, ops endpoints, and security regressions (refresh rotation/reuse, logout/password invalidation, token-claim mismatch, security headers/CORS, input bounds). They run sequentially (`--no-file-parallelism`) because each suite resets the test database.

@@ -11,7 +11,8 @@ async function main(): Promise<void> {
     INSERT INTO users (role, name, email, password_hash)
     VALUES ('admin', ${name}, ${email}, ${hashPassword(password)})
     ON CONFLICT (lower(email)) DO UPDATE SET
-      role = 'admin', name = EXCLUDED.name, password_hash = EXCLUDED.password_hash
+      role = 'admin', name = EXCLUDED.name, password_hash = EXCLUDED.password_hash,
+      token_version = users.token_version + 1
     RETURNING id
   `;
   console.log(`admin ready: ${email} (user ${user.id})`);

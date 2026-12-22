@@ -168,6 +168,19 @@ describe('auth session hardening', () => {
 });
 
 describe('API hardening', () => {
+  it('serves the interactive docs and OpenAPI schema', async () => {
+    const docs = await app.inject({ method: 'GET', url: '/docs' });
+    expect(docs.statusCode).toBe(200);
+    expect(docs.headers['content-type']).toContain('text/html');
+
+    const spec = await app.inject({ method: 'GET', url: '/docs/json' });
+    expect(spec.statusCode).toBe(200);
+    const document = spec.json() as { openapi: string; paths: Record<string, unknown> };
+    expect(document.openapi).toMatch(/^3\./);
+    expect(document.paths['/api/auth/refresh']).toBeTruthy();
+    expect(document.paths['/api/orders/{id}/track']).toBeTruthy();
+  });
+
   it('sets baseline security headers and honours CORS configuration', async () => {
     const health = await request(app, 'GET', '/healthz');
     expect(health.status).toBe(200);
